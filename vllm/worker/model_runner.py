@@ -98,8 +98,8 @@ class ModelInputForGPU(ModelRunnerInputBase):
     finished_requests_ids: Optional[List[str]] = None
     virtual_engine: int = 0
     async_callback: Optional[Callable] = None
+    seq_group_metadata_list: Optional[List[SequenceGroupMetadata]] = None
     scheduler_outputs: Optional[SchedulerOutputs] = None
-    previous_hidden_states: Optional[torch.Tensor] = None
 
     def as_broadcastable_tensor_dict(self) -> Dict[str, Any]:
         tensor_dict = {
@@ -1108,7 +1108,7 @@ class GPUModelRunnerBase(ModelRunnerBase[TModelInputForGPU]):
 
     def load_model(self) -> None:
         logger.info("Starting to load model %s...", self.model_config.model)
-        with DeviceMemoryProfiler(self.device) as m:
+        with DeviceMemoryProfiler() as m:
             self.model = get_model(vllm_config=self.vllm_config)
 
         self.model_memory_usage = m.consumed_memory
@@ -1650,7 +1650,6 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
         kv_caches: List[torch.Tensor],
         intermediate_tensors: Optional[IntermediateTensors] = None,
         num_steps: int = 1,
-        **kwargs,
     ) -> Optional[Union[List[SamplerOutput], IntermediateTensors]]:
         if num_steps > 1:
             raise ValueError("num_steps > 1 is not supported in ModelRunner")
@@ -1708,10 +1707,6 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
             "finished_requests_ids": model_input.finished_requests_ids,
             "request_ids_to_seq_ids": model_input.request_ids_to_seq_ids,
         } if self.has_inner_state else {}
-        previous_hidden_states = kwargs.get("previous_hidden_states")
-        model_kwargs = {}
-        if previous_hidden_states is not None:
-            model_kwargs["previous_hidden_states"] = previous_hidden_states
         if (self.observability_config is not None
                 and self.observability_config.collect_model_forward_time):
             model_forward_start = torch.cuda.Event(enable_timing=True)
@@ -1729,9 +1724,7 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
                     intermediate_tensors=intermediate_tensors,
                     **MultiModalKwargs.as_kwargs(multi_modal_kwargs,
                                                  device=self.device),
-                    **seqlen_agnostic_kwargs,
-                    **model_kwargs,
-                )
+                    **seqlen_agnostic_kwargs)
 
         if (self.observability_config is not None
                 and self.observability_config.collect_model_forward_time):
@@ -1768,6 +1761,32 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
                 hidden_or_intermediate_states.tensors["model_forward_time"] = (
                     torch.tensor(model_forward_time + orig_model_forward_time))
             return hidden_or_intermediate_states
+
+        #### SLOT Begin Here
+        import os, json
+        if os.environ.get("USE_SLOT") == "True":
+            if not hasattr(self, 'ptuning_params'):
+                print("Initializing Delta for SLOT")
+                delta_path = os.environ.get("delta_path", "code/slot/saved_delta/systemprompt_v4_5_0.1.json")
+                tensor_parallel_size_my = int(os.environ.get("tensor_parallel_size_my", 1))
+
+                try:
+                    with open(delta_path, "r") as f:
+                        delta = json.load(f)["delta"] # shape
+                    
+                    # Ensure we are on the correct device and dtype
+                    delta = torch.tensor(delta[0], device=hidden_or_intermediate_states.device, dtype=hidden_or_intermediate_states.dtype)/tensor_parallel_size_my
+                    self.ptuning_params = delta
+                    print("Initializing END! Delta shape:", delta.shape)
+                except Exception as e:
+                    print(f"Error loading SLOT delta: {e}")
+                    self.ptuning_params = None
+
+            if hasattr(self, 'ptuning_params') and self.ptuning_params is not None:
+                # Basic shape check/broadcasting
+                # print(f"Applying SLOT delta. Hidden shape: {hidden_or_intermediate_states.shape}, Delta shape: {self.ptuning_params.shape}")
+                hidden_or_intermediate_states = hidden_or_intermediate_states + self.ptuning_params
+        #### SLOT End Here
 
         logits = self.model.compute_logits(hidden_or_intermediate_states,
                                            model_input.sampling_metadata)
@@ -1823,7 +1842,7 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
             1. current vLLM instance is KV cache consumer/decode vLLM instance
             2. this batch is not a profiling run
             3. this batch is a prefill run
-
+            
         Args:
             model_input: input to the model executable
             kv_caches: vLLM's paged memory
@@ -1848,7 +1867,7 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
             1. current vLLM instance is KV cache producer/prefill vLLM instance
             2. this batch is not a profiling run
             3. this batch is a prefill run
-
+            
         Args:
             model_input: input to the model executable
             kv_caches: vLLM's paged memory
@@ -1984,11 +2003,7 @@ class CUDAGraphRunner(nn.Module):
         # Copy the input tensors to the input buffers.
         self.input_buffers["input_ids"].copy_(input_ids, non_blocking=True)
         if positions is not None:
-            # in some case like MLA, it will reuse positions in metadata
-            # but truncate them to the original size
-            # so the shape is not padded, we need to copy partial only
-            self.input_buffers["positions"][:positions.shape[0]].copy_(
-                positions, non_blocking=True)
+            self.input_buffers["positions"].copy_(positions, non_blocking=True)
 
         if self.backend_name != "NO_ATTENTION":
             self.input_buffers["slot_mapping"].copy_(
